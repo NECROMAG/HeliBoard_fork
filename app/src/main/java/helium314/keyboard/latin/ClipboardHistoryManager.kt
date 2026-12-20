@@ -46,6 +46,9 @@ class ClipboardHistoryManager(
     private var clipboardSuggestionView: View? = null
     private var clipboardDao: ClipboardDao? = null
     private var tempPrimaryClip = false
+    private var screenshotWatcher: ScreenshotWatcher? = null
+    private var lastSavedUri: Uri? = null
+    private var lastSavedTime: Long = 0L
 
     fun onCreate() {
         clipboardManager = latinIME.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -53,9 +56,15 @@ class ClipboardHistoryManager(
         clipboardDao = ClipboardDao.getInstance(latinIME)
         if (latinIME.mSettings.current.mClipboardHistoryEnabled)
             fetchPrimaryClip()
+        screenshotWatcher = ScreenshotWatcher(latinIME) { uri, mimeType, displayName ->
+            onScreenshotCaptured(uri, mimeType, displayName)
+        }
+        screenshotWatcher?.ensureStarted()
     }
 
     fun onDestroy() {
+        screenshotWatcher?.shutdown()
+        screenshotWatcher = null
         clipboardManager.removePrimaryClipChangedListener(this)
     }
 
@@ -65,6 +74,18 @@ class ClipboardHistoryManager(
             fetchPrimaryClip()
             dontShowCurrentSuggestion = false
         }
+    }
+
+    private fun onScreenshotCaptured(uri: Uri, mimeType: String, displayName: String) {
+        if (!latinIME.mSettings.current.mClipboardHistoryEnabled) return
+        val now = System.currentTimeMillis()
+        if (uri == lastSavedUri && now - lastSavedTime < 5000L) return
+        if (!maySaveFromUri(uri, latinIME)) return
+        lastSavedUri = uri
+        lastSavedTime = now
+        val label = displayName.ifBlank { "Screenshot" }
+        val description = ClipDescription(label, arrayOf(mimeType))
+        clipboardDao?.addClipUri(now, false, uri, description, latinIME)
     }
 
     // todo for later
@@ -83,6 +104,8 @@ class ClipboardHistoryManager(
             if (TextUtils.isEmpty(content)) return
             clipboardDao?.addClip(timeStamp, false, content.toString())
         } else if (maySaveFromUri(clipItem.uri, latinIME)) {
+            lastSavedUri = clipItem.uri
+            lastSavedTime = timeStamp
             clipboardDao?.addClipUri(timeStamp, false, clipItem.uri, description, latinIME)
         }
     }
@@ -161,7 +184,10 @@ class ClipboardHistoryManager(
 
     // We do not want to update history while user is visualizing it, so we check retention only
     // when history is about to be shown
-    fun prepareClipboardHistory() = clipboardDao?.clearOldClips(true)
+    fun prepareClipboardHistory() = run {
+        screenshotWatcher?.ensureStarted()
+        clipboardDao?.clearOldClips(true)
+    }
 
     fun getHistorySize() = clipboardDao?.count() ?: 0
 
@@ -179,6 +205,7 @@ class ClipboardHistoryManager(
     }
 
     fun getClipboardSuggestionView(editorInfo: EditorInfo?, parent: ViewGroup?): View? {
+        screenshotWatcher?.ensureStarted()
         // maybe no need to create a new view
         // but a cache has to consider a few possible changes, so better don't implement without need
         clipboardSuggestionView = null
