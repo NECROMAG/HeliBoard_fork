@@ -7,6 +7,8 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
@@ -50,6 +52,11 @@ class ClipboardHistoryManager(
     private var lastSavedUri: Uri? = null
     private var lastSavedTime: Long = 0L
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var restoreClipRunnable: Runnable? = null
+    private var clearTempFlagRunnable: Runnable? = null
+    private var savedPrimaryClip: ClipData? = null
+
     fun onCreate() {
         clipboardManager = latinIME.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         clipboardManager.addPrimaryClipChangedListener(this)
@@ -63,12 +70,18 @@ class ClipboardHistoryManager(
     }
 
     fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        restoreClipRunnable = null
+        clearTempFlagRunnable = null
+        savedPrimaryClip = null
+        tempPrimaryClip = false
         screenshotWatcher?.shutdown()
         screenshotWatcher = null
         clipboardManager.removePrimaryClipChangedListener(this)
     }
 
     override fun onPrimaryClipChanged() {
+        if (tempPrimaryClip) return
         // Make sure we read clipboard content only if history settings is set
         if (latinIME.mSettings.current.mClipboardHistoryEnabled) {
             fetchPrimaryClip()
@@ -86,6 +99,116 @@ class ClipboardHistoryManager(
         val label = displayName.ifBlank { "Screenshot" }
         val description = ClipDescription(label, arrayOf(mimeType))
         clipboardDao?.addClipUri(now, false, uri, description, latinIME)
+    }
+
+    /**
+     * Instant plain-text paste for clipboard history & suggestions.
+     * Short single-line snippets go through onTextInput; long or multi-line text uses native
+     * android.R.id.paste with a pure text/plain ClipData so WebView/Obsidian inserts in one tick.
+     */
+    fun pasteTextFast(text: String) {
+        if (text.isEmpty()) return
+
+        if (text.length <= FAST_PASTE_THRESHOLD && !text.contains('\n') && !text.contains('\r')) {
+            latinIME.onTextInput(text)
+            return
+        }
+
+        val currentClip = runCatching { clipboardManager.primaryClip }.getOrNull()
+        val desc = currentClip?.description
+        val alreadyCleanMatch = !tempPrimaryClip &&
+            currentClip != null &&
+            currentClip.itemCount > 0 &&
+            desc != null &&
+            desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) &&
+            !desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML) &&
+            currentClip.getItemAt(0)?.text?.toString() == text
+
+        if (alreadyCleanMatch) {
+            triggerNativePaste()
+            return
+        }
+
+        restoreClipRunnable?.let { mainHandler.removeCallbacks(it) }
+        clearTempFlagRunnable?.let { mainHandler.removeCallbacks(it) }
+        restoreClipRunnable = null
+        clearTempFlagRunnable = null
+
+        if (!tempPrimaryClip) {
+            savedPrimaryClip = currentClip
+        }
+
+        tempPrimaryClip = true
+        val setOk = try {
+            clipboardManager.setPrimaryClip(ClipData.newPlainText("", text))
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "fast paste setPrimaryClip failed", e)
+            false
+        }
+
+        if (!setOk) {
+            tempPrimaryClip = false
+            savedPrimaryClip = null
+            latinIME.onTextInput(text)
+            return
+        }
+
+        triggerNativePaste()
+
+        val restore = Runnable {
+            restoreClipRunnable = null
+            val original = savedPrimaryClip
+            savedPrimaryClip = null
+            if (original != null) {
+                restorePrimaryClip(original)
+            }
+            val clearFlag = Runnable {
+                clearTempFlagRunnable = null
+                tempPrimaryClip = false
+            }
+            clearTempFlagRunnable = clearFlag
+            mainHandler.postDelayed(clearFlag, 150L)
+        }
+        restoreClipRunnable = restore
+        mainHandler.postDelayed(restore, 450L)
+    }
+
+    private fun triggerNativePaste() {
+        val ic = latinIME.currentInputConnection
+        val pasted = ic?.performContextMenuAction(android.R.id.paste) == true
+        if (!pasted) {
+            latinIME.onEvent(
+                Event.createSoftwareKeypressEvent(
+                    KeyCode.CLIPBOARD_PASTE, 0,
+                    Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false
+                )
+            )
+        }
+    }
+
+    private fun restorePrimaryClip(primaryClip: ClipData) {
+        try {
+            clipboardManager.setPrimaryClip(primaryClip)
+        } catch (e: Exception) {
+            Log.i(TAG, "could not go back to old primary clip", e)
+            val clip = clipboardDao?.getAll()?.firstOrNull {
+                it.timeStamp == ClipboardManagerCompat.getClipTimestamp(primaryClip)
+            }
+            runCatching {
+                if (clip?.filename != null) {
+                    clipboardManager.setPrimaryClip(ClipData(
+                        ClipDescription(clip.text, clip.mimeTypes?.toTypedArray()),
+                        ClipData.Item(clip.getContentUri(latinIME))
+                    ))
+                } else if (clip != null) {
+                    clipboardManager.setPrimaryClip(ClipData(
+                        ClipDescription("", arrayOf("text/*")),
+                        ClipData.Item(clip.text)
+                    ))
+                }
+            }
+        }
     }
 
     // todo for later
@@ -140,24 +263,7 @@ class ClipboardHistoryManager(
         // todo: replacing the current primary clip is far from ideal, try finding a different way
         GlobalScope.launch {
             delay(500)
-            try {
-                clipboardManager.setPrimaryClip(primaryClip)
-            } catch (e: Exception) {
-                Log.i(TAG, "could not go back to old primary clip", e)
-                // happens wen the clip was a file
-                // try to find it in out clipboard entries
-                val clip = clipboardDao?.getAll()?.firstOrNull { it.timeStamp == ClipboardManagerCompat.getClipTimestamp(primaryClip) }
-                if (clip?.filename != null)
-                    clipboardManager.setPrimaryClip(ClipData(
-                        ClipDescription(clip.text, clip.mimeTypes?.toTypedArray()),
-                        ClipData.Item(clip.getContentUri(latinIME))
-                    ))
-                else if (clip != null)
-                    clipboardManager.setPrimaryClip(ClipData(
-                        ClipDescription("", arrayOf("text/*")),
-                        ClipData.Item(clip.text)
-                    ))
-            }
+            restorePrimaryClip(primaryClip)
         }
     }
 
@@ -240,7 +346,7 @@ class ClipboardHistoryManager(
         }
         val onClickListener = View.OnClickListener {
             dontShowCurrentSuggestion = true
-            if (hasText) latinIME.onTextInput(content.toString())
+            if (hasText) pasteTextFast(content.toString())
             else latinIME.onEvent(Event.createSoftwareKeypressEvent(KeyCode.CLIPBOARD_PASTE, 0,
                 Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
             AudioAndHapticFeedbackManager.getInstance().performHapticAndAudioFeedback(KeyCode.NOT_SPECIFIED, it, HapticEvent.KEY_PRESS)
@@ -294,6 +400,7 @@ class ClipboardHistoryManager(
 
     companion object {
         private val TAG = "ClipboardHistoryManager"
+        private const val FAST_PASTE_THRESHOLD = 120
 
         // avoid showing the current suggestion because it has been dismissed or pasted
         private var dontShowCurrentSuggestion: Boolean = false
