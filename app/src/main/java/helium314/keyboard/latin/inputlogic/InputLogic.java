@@ -134,6 +134,7 @@ public final class InputLogic {
     private boolean mJustRevertedACommit = false;
 
     private long mCursorMoveExpectedUntil = 0L;
+    private long mPendingNativeSelectionUntil = 0L;
 
     /**
      * Create a new instance of the input logic.
@@ -152,6 +153,11 @@ public final class InputLogic {
         mInputLogicHandler = new InputLogicHandler(mLatinIME.mHandler, this);
         mSuggest = new Suggest(dictionaryFacilitator);
         mDictionaryFacilitator = dictionaryFacilitator;
+    }
+
+    private boolean isSelectionSmallForImeRead() {
+        return Math.abs(mConnection.getExpectedSelectionEnd() - mConnection.getExpectedSelectionStart())
+                <= MAX_SELECTION_FOR_IME_READ;
     }
 
     /**
@@ -174,6 +180,7 @@ public final class InputLogic {
         resetComposingState(true /* alsoResetLastComposedWord */);
         mDeleteCount = 0;
         mSpaceState = SpaceState.NONE;
+        mPendingNativeSelectionUntil = 0L;
         mRecapitalizeStatus.disable(); // Do not perform recapitalize until the cursor is moved once
         mCurrentlyPressedHardwareKeys.clear();
         mSuggestedWords = SuggestedWords.getEmptyInstance();
@@ -224,6 +231,7 @@ public final class InputLogic {
         resetComposingState(true);
         mInputLogicHandler.reset();
         mSpaceState = SpaceState.NONE;
+        mPendingNativeSelectionUntil = 0L;
     }
 
     /**
@@ -237,12 +245,13 @@ public final class InputLogic {
      * @return the complete transaction object
      */
     public InputTransaction onTextInput(SettingsValues settingsValues, Event event, CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
+        mPendingNativeSelectionUntil = 0L;
         String rawText = event.getTextToCommit().toString();
         InputTransaction inputTransaction = new InputTransaction(settingsValues, event,
                 SystemClock.uptimeMillis(), mSpaceState,
                 getActualCapsMode(settingsValues, keyboardCapsMode));
         mConnection.beginBatchEdit();
-        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection())
+        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection() && isSelectionSmallForImeRead())
             BackgroundGatheringCache.INSTANCE.onEditSelection(mConnection.getSelectedText(0), mConnection.getTextBeforeCursor(40, 0), mConnection.getTextAfterCursor(40, 0));
         if (mWordComposer.isComposingWord()) {
             if (mWordComposer.isCursorFrontOrMiddleOfComposingWord()) {
@@ -286,6 +295,7 @@ public final class InputLogic {
     // interface
     public InputTransaction onPickSuggestionManually(SettingsValues settingsValues, SuggestedWordInfo suggestionInfo,
             CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
+        mPendingNativeSelectionUntil = 0L;
         if (isInlineEmojiSearchAction()) {
             deleteTextReplacedByEmoji();
         }
@@ -399,6 +409,7 @@ public final class InputLogic {
             // note that arrow keys are not considered, because for them isBelatedExpectedUpdate returns false
             return expectCursorMove;
         }
+        mPendingNativeSelectionUntil = 0L;
 
         // if all text is gone, we treat it like onStartInput
         if (GestureDataGatheringKt.useBackgroundGathering && newSelStart == 0 && newSelEnd == 0 && !mConnection.hasTextAfterCursor())
@@ -490,7 +501,7 @@ public final class InputLogic {
             CapsMode keyboardCapsMode, LatinIME.UIHandler handler) {
         mJustRevertedACommit = false;
 
-        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection())
+        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection() && isSelectionSmallForImeRead())
             BackgroundGatheringCache.INSTANCE.onEditSelection(mConnection.getSelectedText(0), mConnection.getTextBeforeCursor(40, 0), mConnection.getTextAfterCursor(40, 0));
         if (GestureDataGatheringKt.useBackgroundGathering && mWordComposer.isComposingWord() && mWordComposer.isCursorFrontOrMiddleOfComposingWord())
             BackgroundGatheringCache.INSTANCE.onEditWord(mWordComposer.getTypedWord());
@@ -538,12 +549,13 @@ public final class InputLogic {
     }
 
     public void onStartBatchInput(SettingsValues settingsValues, KeyboardSwitcher keyboardSwitcher, LatinIME.UIHandler handler) {
+        mPendingNativeSelectionUntil = 0L;
         mInputLogicHandler.onStartBatchInput();
         handler.showGesturePreviewAndSetSuggestions(SuggestedWords.getEmptyBatchInstance(), false);
         handler.cancelUpdateSuggestionStrip();
         ++mAutoCommitSequenceNumber;
 
-        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection())
+        if (GestureDataGatheringKt.useBackgroundGathering && mConnection.hasSelection() && isSelectionSmallForImeRead())
             BackgroundGatheringCache.INSTANCE.onEditSelection(mConnection.getSelectedText(0), mConnection.getTextBeforeCursor(40, 0), mConnection.getTextAfterCursor(40, 0));
         if (GestureDataGatheringKt.useBackgroundGathering && mWordComposer.isComposingWord() && mWordComposer.isCursorFrontOrMiddleOfComposingWord())
             BackgroundGatheringCache.INSTANCE.onEditWord(mWordComposer.getTypedWord());
@@ -785,6 +797,8 @@ public final class InputLogic {
                 mWordComposer.applyProcessedEvent(event, true);
                 break;
             case KeyCode.CLIPBOARD_SELECT_ALL:
+                resetComposingState(true);
+                mPendingNativeSelectionUntil = SystemClock.elapsedRealtime() + 1000L;
                 if (!ClipboardHistoryManager.nativeSelectAll(mLatinIME.getCurrentInputConnection())) {
                     mConnection.selectAll();
                 }
@@ -798,6 +812,7 @@ public final class InputLogic {
                 }
                 break;
             case KeyCode.CLIPBOARD_COPY_ALL: {
+                resetComposingState(true);
                 final InputConnection ic = mLatinIME.getCurrentInputConnection();
                 if (!(ClipboardHistoryManager.nativeSelectAll(ic) && ClipboardHistoryManager.nativeCopy(ic))) {
                     mConnection.copyText(false);
@@ -808,6 +823,8 @@ public final class InputLogic {
                 mLatinIME.getClipboardHistoryManager().clearHistory();
                 break;
             case KeyCode.CLIPBOARD_CUT:
+                resetComposingState(true);
+                mPendingNativeSelectionUntil = 0L;
                 if (ClipboardHistoryManager.nativeCut(mLatinIME.getCurrentInputConnection())) {
                     inputTransaction.setDidAffectContents();
                 } else if (mConnection.hasSelection()) {
@@ -931,6 +948,7 @@ public final class InputLogic {
      * @param inputTransaction The transaction in progress.
      */
     private void handleNonFunctionalEvent(final Event event, final InputTransaction inputTransaction, final LatinIME.UIHandler handler) {
+        mPendingNativeSelectionUntil = 0L;
         inputTransaction.setDidAffectContents();
         if (event.getCodePoint() == Constants.CODE_ENTER) {
             final EditorInfo editorInfo = getCurrentInputEditorInfo();
@@ -977,8 +995,7 @@ public final class InputLogic {
         final SettingsValues sv = inputTransaction.getSettingsValues();
 
         // wrap / unwrap selected text in codepoint pairs (skip huge selections to avoid 32KB IPC truncation)
-        final int selectedLen = Math.abs(mConnection.getExpectedSelectionEnd() - mConnection.getExpectedSelectionStart());
-        if (!mWordComposer.isComposingWord() && mConnection.hasSelection() && selectedLen <= MAX_SELECTION_FOR_IME_READ) {
+        if (!mWordComposer.isComposingWord() && mConnection.hasSelection() && isSelectionSmallForImeRead()) {
             final int pairedCodepoint = sv.mSpacingAndPunctuations.getSecondInSymbolPair(codePoint);
             if (pairedCodepoint != Constants.NOT_A_CODE) {
                 wrapSelection(codePoint, pairedCodepoint);
@@ -1330,6 +1347,28 @@ public final class InputLogic {
             inputTransaction.setRequiresUpdateSuggestions();
             return;
         }
+
+        // Delete active selection natively via KEYCODE_DEL so WebView/Obsidian and large or
+        // backward selections delete reliably on the first tap without collapsing selection first.
+        final boolean hasPendingNativeSelection = mPendingNativeSelectionUntil > SystemClock.elapsedRealtime();
+        if (mConnection.hasSelection() || hasPendingNativeSelection) {
+            mPendingNativeSelectionUntil = 0L;
+            final int selStart = mConnection.getExpectedSelectionStart();
+            final int selEnd = mConnection.getExpectedSelectionEnd();
+            final int numCharsDeleted = Math.abs(selEnd - selStart);
+            if (mConnection.hasSelection() && numCharsDeleted > 0 && numCharsDeleted <= 128) {
+                CharSequence selection = mConnection.getSelectedText(0);
+                if (!TextUtils.isEmpty(selection)) {
+                    unlearnWord(selection.toString(), sv, DictionaryFacilitator.UnlearnEvent.BACKSPACE);
+                }
+            }
+            mConnection.finishComposingText();
+            sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL);
+            StatsUtils.onBackspaceSelectedText(Math.max(1, numCharsDeleted));
+            restartSuggestionsAfterDelete(inputTransaction);
+            return;
+        }
+
         if (mLastComposedWord.canRevertCommit() && sv.mBackspaceRevertsAutocorrect) {
             String lastComposedWord = mLastComposedWord.mTypedWord;
             revertCommit(inputTransaction);
@@ -1359,32 +1398,6 @@ public final class InputLogic {
             }
         }
 
-        // No cancelling of commit/double space/swap: we have a regular backspace.
-        // We should backspace one char and restart suggestion if at the end of a word.
-        if (mConnection.hasSelection()) {
-            // If there is a selection, remove it.
-            // Only read selected text for short word-sized selections to avoid IPC stalls.
-            final int selStart = mConnection.getExpectedSelectionStart();
-            final int selEnd = mConnection.getExpectedSelectionEnd();
-            final int numCharsDeleted = Math.abs(selEnd - selStart);
-            if (numCharsDeleted > 0 && numCharsDeleted <= 128) {
-                CharSequence selection = mConnection.getSelectedText(0);
-                if (!TextUtils.isEmpty(selection)) {
-                    unlearnWord(selection.toString(), sv, DictionaryFacilitator.UnlearnEvent.BACKSPACE);
-                }
-            }
-            if (numCharsDeleted > MAX_SELECTION_FOR_IME_READ) {
-                mConnection.commitText("", 1);
-            } else {
-                final int maxSel = Math.max(selStart, selEnd);
-                mConnection.setSelection(maxSel, maxSel);
-                mConnection.deleteTextBeforeCursor(numCharsDeleted);
-            }
-            StatsUtils.onBackspaceSelectedText(numCharsDeleted);
-            restartSuggestionsAfterDelete(inputTransaction);
-            return;
-        }
-
         boolean hasUnlearnedWordBeingDeleted = false;
         // There is no selection, just delete one character.
         if (sv.mInputAttributes.isTypeNull()
@@ -1412,19 +1425,9 @@ public final class InputLogic {
         } else {
             int codePointBeforeCursor = mConnection.getCodePointBeforeCursor();
             if (codePointBeforeCursor == Constants.NOT_A_CODE) {
-                // HACK for backward compatibility with broken apps that haven't realized
-                // yet that hardware keyboards are not the only way of inputting text.
-                // Nothing to delete before the cursor. We should not do anything, but many
-                // broken apps expect something to happen in this case so that they can
-                // catch it and have their broken interface react. If you need the keyboard
-                // to do this, you're doing it wrong -- please fix your app.
-                //  To make this more interesting, web browsers, and apps that are basically
-                // browsers under the hood, in many cases don't understand "deleteSurroundingText".
-                // So we try to send a backspace keypress instead.
-                if ((sv.mInputAttributes.mInputType & InputType.TYPE_MASK_VARIATION)
-                        == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT)
-                    sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL);
-                else mConnection.deleteTextBeforeCursor(1);
+                // Always send KEYCODE_DEL when nothing is cached before cursor so any unsynced
+                // selection starting at index 0 (e.g. WebView / Obsidian) still deletes cleanly.
+                sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL);
                 return;
             }
             int lengthToDelete = deleteWord
