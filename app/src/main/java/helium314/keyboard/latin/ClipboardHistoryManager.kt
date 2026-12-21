@@ -7,22 +7,26 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.text.InputType
 import android.text.TextUtils
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
 import androidx.core.view.inputmethod.InputContentInfoCompat
 import androidx.core.view.isGone
 import androidx.core.view.isVisible
-import helium314.keyboard.keyboard.KeyboardTypeface
 import helium314.keyboard.compat.ClipboardManagerCompat
 import helium314.keyboard.event.Event
 import helium314.keyboard.event.HapticEvent
+import helium314.keyboard.keyboard.KeyboardTypeface
 import helium314.keyboard.keyboard.internal.KeyboardIconsSet
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
 import helium314.keyboard.latin.common.ColorType
@@ -116,13 +120,16 @@ class ClipboardHistoryManager(
 
         val currentClip = runCatching { clipboardManager.primaryClip }.getOrNull()
         val desc = currentClip?.description
+        val existingText = if (currentClip != null && currentClip.itemCount > 0) {
+            currentClip.getItemAt(0)?.text
+        } else null
         val alreadyCleanMatch = !tempPrimaryClip &&
-            currentClip != null &&
-            currentClip.itemCount > 0 &&
             desc != null &&
             desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN) &&
             !desc.hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML) &&
-            currentClip.getItemAt(0)?.text?.toString() == text
+            existingText != null &&
+            existingText.length == text.length &&
+            existingText.toString() == text
 
         if (alreadyCleanMatch) {
             triggerNativePaste()
@@ -211,9 +218,6 @@ class ClipboardHistoryManager(
         }
     }
 
-    // todo for later
-    //  setting whether to store sensitive clip data?
-    //  care about other clip items than first?
     private fun fetchPrimaryClip() {
         if (tempPrimaryClip) return // avoid updating history
         val clipData = clipboardManager.primaryClip ?: return
@@ -223,7 +227,7 @@ class ClipboardHistoryManager(
         val timeStamp = ClipboardManagerCompat.getClipTimestamp(clipData)
 
         if (description.hasMimeType("text/*")) {
-            val content = clipItem.coerceToText(latinIME)
+            val content = clipItem.text ?: clipItem.coerceToText(latinIME)
             if (TextUtils.isEmpty(content)) return
             clipboardDao?.addClip(timeStamp, false, content.toString())
         } else if (maySaveFromUri(clipItem.uri, latinIME)) {
@@ -239,13 +243,10 @@ class ClipboardHistoryManager(
         if (clipData.itemCount == 0) return null
         val clipItem = clipData.getItemAt(0) ?: return null
         return if (clipData.description?.hasMimeType("text/*") == true)
-            clipItem.coerceToText(latinIME).toString().takeIf { it.isNotEmpty() }
+            (clipItem.text ?: clipItem.coerceToText(latinIME)).toString().takeIf { it.isNotEmpty() }
         else null
     }
 
-    // fallback method because in some apps there is no supported mime type and commitContend does nothing,
-    // but KeyEvent.KEYCODE_PASTE for pasting from primary clip works fine
-    // (actually we do change the primary clip, but (try to) revert immediately)
     fun pasteWithoutChangingClips(content: InputContentInfoCompat) {
         Log.d(TAG, "trying fallback pasting with system clipboard")
         val primaryClip = clipboardManager.primaryClip
@@ -257,10 +258,6 @@ class ClipboardHistoryManager(
         tempPrimaryClip = false
         if (primaryClip == null)
             return
-        // we need to wait a little before switching back to the original primary clip
-        // a. it can happen that we switch back before the pasting has started, in that case we only past the primary clip
-        // b. if we switch while the clip is pasted, it might crash the app (tested with joplin and logseq)
-        // todo: replacing the current primary clip is far from ideal, try finding a different way
         GlobalScope.launch {
             delay(500)
             restorePrimaryClip(primaryClip)
@@ -288,8 +285,6 @@ class ClipboardHistoryManager(
         clipboardDao?.sort()
     }
 
-    // We do not want to update history while user is visualizing it, so we check retention only
-    // when history is about to be shown
     fun prepareClipboardHistory() = run {
         screenshotWatcher?.ensureStarted()
         clipboardDao?.clearOldClips(true)
@@ -312,11 +307,8 @@ class ClipboardHistoryManager(
 
     fun getClipboardSuggestionView(editorInfo: EditorInfo?, parent: ViewGroup?): View? {
         screenshotWatcher?.ensureStarted()
-        // maybe no need to create a new view
-        // but a cache has to consider a few possible changes, so better don't implement without need
         clipboardSuggestionView = null
 
-        // get the content, or return null
         if (!latinIME.mSettings.current.mSuggestClipboardContent) return null
         if (dontShowCurrentSuggestion) return null
         if (parent == null) return null
@@ -328,19 +320,18 @@ class ClipboardHistoryManager(
         if (!hasText && !hasImage) return null
         val timeStamp = ClipboardManagerCompat.getClipTimestamp(clipData)
         if (System.currentTimeMillis() - timeStamp > RECENT_TIME_MILLIS) return null
-        val content = clipItem.coerceToText(latinIME)
+        val content = clipItem.text ?: clipItem.coerceToText(latinIME)
 
-        // create the view
         val binding = ClipboardSuggestionBinding.inflate(LayoutInflater.from(latinIME), parent, false)
         val textView = binding.clipboardSuggestionText
         val clipIcon = KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.PASTE.name.lowercase())
-        clipIcon?.setBounds(0, 0, textView.lineHeight, textView.lineHeight) // scale the icon to the text
+        clipIcon?.setBounds(0, 0, textView.lineHeight, textView.lineHeight)
         textView.setCompoundDrawablesRelative(clipIcon, null, null, null)
         val inputType = editorInfo?.inputType ?: InputType.TYPE_NULL
         if (hasText) {
             if (TextUtils.isEmpty(content)) return null
             if (InputTypeUtils.isNumberInputType(inputType) && !content.isValidNumber()) return null
-            val shortenedContent = content.take(200) // for display only
+            val shortenedContent = content.take(200)
             KeyboardTypeface.applyToTextView(textView)
             textView.text = (if (isClipSensitive(inputType)) "*".repeat(shortenedContent.length) else shortenedContent)
         }
@@ -361,7 +352,7 @@ class ClipboardHistoryManager(
             try {
                 imageView.setImageURI(clipItem.uri)
             } catch (e: Exception) {
-                Log.w(TAG, "error setting clipboard image", e) // happens with SecurityException: Permission Denial
+                Log.w(TAG, "error setting clipboard image", e)
                 return null
             }
             imageView.setOnClickListener(onClickListener)
@@ -369,10 +360,6 @@ class ClipboardHistoryManager(
 
         val closeButton = binding.clipboardSuggestionClose
         closeButton.setImageDrawable(KeyboardIconsSet.instance.getIconDrawable(ToolbarKey.CLOSE_HISTORY.name.lowercase()))
-        // don't, because this makes the button harder to hit (but the size is nice)
-        // closeButton.layoutParams.width = textView.lineHeight // scale the icon to the text
-        // closeButton.layoutParams.height = textView.lineHeight
-        // just shrink the image a little, but don't change button size
         closeButton.scaleX = 0.8f
         closeButton.scaleY = 0.8f
         closeButton.setOnClickListener { removeClipboardSuggestion() }
@@ -391,7 +378,6 @@ class ClipboardHistoryManager(
         dontShowCurrentSuggestion = true
         val csv = clipboardSuggestionView ?: return
         if (csv.parent != null && !csv.isGone) {
-            // clipboard view is shown ->
             latinIME.setNeutralSuggestionStrip()
             latinIME.mHandler.postResumeSuggestions(false)
         }
@@ -402,10 +388,50 @@ class ClipboardHistoryManager(
         private val TAG = "ClipboardHistoryManager"
         private const val FAST_PASTE_THRESHOLD = 120
 
-        // avoid showing the current suggestion because it has been dismissed or pasted
         private var dontShowCurrentSuggestion: Boolean = false
 
-        const val RECENT_TIME_MILLIS = 3 * 60 * 1000L // 3 minutes (for clipboard suggestions)
+        const val RECENT_TIME_MILLIS = 3 * 60 * 1000L
+
+        /**
+         * Native in-process copy/cut/selectAll via performContextMenuAction.
+         * Bypasses InputConnection.getSelectedText() and its ~32 KB (~1000-line) IPC limit.
+         */
+        @JvmStatic
+        fun nativeCopy(ic: InputConnection?): Boolean {
+            if (ic == null) return false
+            if (ic.performContextMenuAction(android.R.id.copy)) return true
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                sendKey(ic, KeyEvent.KEYCODE_COPY)
+            } else {
+                sendKey(ic, KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON)
+            }
+        }
+
+        @JvmStatic
+        fun nativeCut(ic: InputConnection?): Boolean {
+            if (ic == null) return false
+            if (ic.performContextMenuAction(android.R.id.cut)) return true
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                sendKey(ic, KeyEvent.KEYCODE_CUT)
+            } else {
+                sendKey(ic, KeyEvent.KEYCODE_X, KeyEvent.META_CTRL_ON)
+            }
+        }
+
+        @JvmStatic
+        fun nativeSelectAll(ic: InputConnection?): Boolean {
+            if (ic == null) return false
+            ic.finishComposingText()
+            if (ic.performContextMenuAction(android.R.id.selectAll)) return true
+            return sendKey(ic, KeyEvent.KEYCODE_A, KeyEvent.META_CTRL_ON)
+        }
+
+        private fun sendKey(ic: InputConnection, keyCode: Int, metaState: Int = 0): Boolean {
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0, metaState)
+            val up = KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0, metaState)
+            return ic.sendKeyEvent(down) && ic.sendKeyEvent(up)
+        }
 
         private fun maySaveFromUri(uri: Uri?, context: Context): Boolean {
             val maxSize = context.prefs().getInt(Settings.PREF_CLIPBOARD_FILES_SIZE_LIMIT, Defaults.PREF_CLIPBOARD_FILES_SIZE_LIMIT)
@@ -415,10 +441,10 @@ class ClipboardHistoryManager(
                 context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null).use {
                     if (it?.moveToFirst() != true) return false
                     val size = it.getLong(0)
-                    return size <= maxSize * 1000000 // maxSize is megabytes
+                    return size <= maxSize * 1000000
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "error checking clip size", e) // happens with SecurityException: Permission Denial
+                Log.w(TAG, "error checking clip size", e)
                 return false
             }
         }
