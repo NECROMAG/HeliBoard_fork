@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import helium314.keyboard.addons.OverlayPermissionHelper
 import helium314.keyboard.latin.R
 import helium314.keyboard.latin.utils.Theme
 import helium314.keyboard.latin.utils.UncachedInputMethodManagerUtils
@@ -90,6 +91,8 @@ fun WelcomeWizard(
     var isCurrent by remember { mutableStateOf(UncachedInputMethodManagerUtils.isThisImeCurrent(ctx, imm)) }
     var hasMediaPerm by remember { mutableStateOf(checkMediaGranted()) }
     var mediaHandled by rememberSaveable { mutableStateOf(checkMediaGranted()) }
+    var hasOverlayPerm by remember { mutableStateOf(OverlayPermissionHelper.canDrawOverlays(ctx)) }
+    var overlayHandled by rememberSaveable { mutableStateOf(OverlayPermissionHelper.canDrawOverlays(ctx)) }
     var testText by rememberSaveable { mutableStateOf("") }
 
     var pendingAutoPerm by remember { mutableStateOf(false) }
@@ -121,7 +124,6 @@ fun WelcomeWizard(
         }
     }
 
-    // Keep step statuses synced while user interacts with system pickers/settings
     LaunchedEffect(Unit) {
         while (true) {
             isEnabled = UncachedInputMethodManagerUtils.isThisImeEnabled(ctx, imm)
@@ -129,11 +131,13 @@ fun WelcomeWizard(
             val granted = checkMediaGranted()
             hasMediaPerm = granted
             if (granted) mediaHandled = true
+            val overlay = OverlayPermissionHelper.canDrawOverlays(ctx)
+            hasOverlayPerm = overlay
+            if (overlay) overlayHandled = true
             delay(250L)
         }
     }
 
-    // Auto-trigger "Allow" dialog for screenshots right after keyboard is selected
     LaunchedEffect(isCurrent) {
         if (isCurrent && pendingAutoPerm) {
             pendingAutoPerm = false
@@ -154,7 +158,8 @@ fun WelcomeWizard(
         !isEnabled -> 1
         !isCurrent -> 2
         !hasMediaPerm && !mediaHandled -> 3
-        else -> 4
+        !hasOverlayPerm && !overlayHandled -> 4
+        else -> 5
     }
 
     val openEnableSettings = {
@@ -162,6 +167,11 @@ fun WelcomeWizard(
             addCategory(Intent.CATEGORY_DEFAULT)
         }
         settingsLauncher.launch(intent)
+    }
+
+    val openOverlaySettings = {
+        overlayHandled = true
+        OverlayPermissionHelper.requestOverlayPermission(ctx, showToast = false)
     }
 
     Surface(
@@ -181,7 +191,7 @@ fun WelcomeWizard(
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 24.dp, vertical = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Text(
                     text = appName,
@@ -190,7 +200,7 @@ fun WelcomeWizard(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "3 быстрых шага — раскладка и настройки уже применены.",
+                    text = "Быстрая настройка — раскладка и конфиг уже применены.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -227,7 +237,7 @@ fun WelcomeWizard(
                     subtitle = when {
                         hasMediaPerm -> "Разрешено"
                         mediaHandled -> "Пропущено (нажми, чтобы разрешить)"
-                        else -> "Доступ к фото, чтобы скриншоты сами попадали в историю"
+                        else -> "Доступ к фото для авто-добавления скриншотов"
                     },
                     done = hasMediaPerm,
                     active = activeStep == 3,
@@ -235,8 +245,22 @@ fun WelcomeWizard(
                     onClick = { permissionLauncher.launch(mediaPermission) }
                 )
 
+                SetupStepCard(
+                    number = "4",
+                    title = "Плавающие панели",
+                    subtitle = when {
+                        hasOverlayPerm -> "Разрешено"
+                        overlayHandled -> "Пропущено (нажми, чтобы разрешить)"
+                        else -> "«Поверх других окон» для панелей списков и навигации"
+                    },
+                    done = hasOverlayPerm,
+                    active = activeStep == 4,
+                    enabled = isEnabled,
+                    onClick = openOverlaySettings
+                )
+
                 if (isEnabled && isCurrent) {
-                    Spacer(Modifier.height(4.dp))
+                    Spacer(Modifier.height(2.dp))
                     OutlinedTextField(
                         value = testText,
                         onValueChange = { testText = it },
@@ -247,12 +271,13 @@ fun WelcomeWizard(
                     )
                 }
 
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(6.dp))
 
                 val primaryLabel = when (activeStep) {
                     1 -> "1. Включить клавиатуру"
                     2 -> "2. Выбрать клавиатуру"
                     3 -> "3. Разрешить доступ к скриншотам"
+                    4 -> "4. Разрешить плавающие панели"
                     else -> "Готово"
                 }
 
@@ -262,6 +287,7 @@ fun WelcomeWizard(
                             1 -> openEnableSettings()
                             2 -> openPicker()
                             3 -> permissionLauncher.launch(mediaPermission)
+                            4 -> openOverlaySettings()
                             else -> finish()
                         }
                     },
@@ -280,8 +306,11 @@ fun WelcomeWizard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    if (activeStep == 3) {
-                        TextButton(onClick = { mediaHandled = true }) {
+                    if (activeStep == 3 || activeStep == 4) {
+                        TextButton(onClick = {
+                            if (activeStep == 3) mediaHandled = true
+                            else overlayHandled = true
+                        }) {
                             Text("Пропустить")
                         }
                         Spacer(Modifier.width(8.dp))
