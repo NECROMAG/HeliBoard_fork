@@ -5,39 +5,37 @@ package helium314.keyboard.keyboard.clipboard
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import android.text.TextUtils
 import android.util.AttributeSet
 import android.util.TypedValue
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
-import android.widget.ImageButton
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.recyclerview.widget.RecyclerView
 import androidx.recyclerview.widget.StaggeredGridLayoutManager
 import helium314.keyboard.event.HapticEvent
 import helium314.keyboard.keyboard.KeyboardActionListener
-import helium314.keyboard.keyboard.KeyboardElement
-import helium314.keyboard.keyboard.KeyboardLayoutSet
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.keyboard.KeyboardTypeface
 import helium314.keyboard.keyboard.MainKeyboardView
-import helium314.keyboard.keyboard.PointerTracker
 import helium314.keyboard.keyboard.internal.KeyDrawParams
 import helium314.keyboard.keyboard.internal.KeyVisualAttributes
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
 import helium314.keyboard.latin.ClipboardHistoryManager
 import helium314.keyboard.latin.R
-import helium314.keyboard.latin.common.ColorType
 import helium314.keyboard.latin.common.Constants
 import helium314.keyboard.latin.database.ClipboardDao
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.utils.ResourceUtils
 import helium314.keyboard.latin.utils.ToolbarKey
-import helium314.keyboard.latin.utils.createToolbarKey
-import helium314.keyboard.latin.utils.getEnabledClipboardToolbarKeys
 import helium314.keyboard.latin.utils.onClickToolbarKey
 import helium314.keyboard.latin.utils.onLongClickToolbarKey
-import helium314.keyboard.latin.utils.prefs
 import helium314.keyboard.latin.utils.setToolbarButtonsActivatedStateOnPrefChange
+import java.util.WeakHashMap
 
 @SuppressLint("CustomViewStyleable")
 class ClipboardHistoryView @JvmOverloads constructor(
@@ -51,62 +49,201 @@ class ClipboardHistoryView @JvmOverloads constructor(
     private val clipboardLayoutParams = ClipboardLayoutParams(context)
     private val pinIconId: Int
     private val keyBackgroundId: Int
+    private val attachedLayoutListeners = WeakHashMap<View, Boolean>()
 
     private lateinit var clipboardRecyclerView: ClipboardHistoryRecyclerView
     private lateinit var placeholderView: TextView
-    private val toolbarKeys = mutableListOf<ImageButton>()
     private lateinit var clipboardAdapter: ClipboardAdapter
 
     lateinit var keyboardActionListener: KeyboardActionListener
     private lateinit var clipboardHistoryManager: ClipboardHistoryManager
+
+    private val adapterObserver = object : RecyclerView.AdapterDataObserver() {
+        override fun onChanged() = postRestyleVisibleCards()
+        override fun onItemRangeChanged(positionStart: Int, itemCount: Int) = postRestyleVisibleCards()
+        override fun onItemRangeInserted(positionStart: Int, itemCount: Int) = postRestyleVisibleCards()
+        override fun onItemRangeMoved(fromPosition: Int, toPosition: Int, itemCount: Int) = postRestyleVisibleCards()
+    }
 
     init {
         val clipboardViewAttr = context.obtainStyledAttributes(attrs,
                 R.styleable.ClipboardHistoryView, defStyle, R.style.ClipboardHistoryView)
         pinIconId = clipboardViewAttr.getResourceId(R.styleable.ClipboardHistoryView_iconPinnedClip, 0)
         clipboardViewAttr.recycle()
-        @SuppressLint("UseKtx") // suggestion does not work
+        @SuppressLint("UseKtx")
         val keyboardViewAttr = context.obtainStyledAttributes(attrs, R.styleable.KeyboardView, defStyle, R.style.KeyboardView)
         keyBackgroundId = keyboardViewAttr.getResourceId(R.styleable.KeyboardView_keyBackground, 0)
         keyboardViewAttr.recycle()
         fitsSystemWindows = true
     }
 
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         val res = context.resources
-        // The main keyboard expands to the entire this {@link KeyboardView}.
         val width = ResourceUtils.getKeyboardWidth(context, Settings.getValues()) + paddingLeft + paddingRight
         val height = ResourceUtils.getSecondaryKeyboardHeight(res, Settings.getValues()) + paddingTop + paddingBottom
         setMeasuredDimension(width, height)
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun initialize() { // needs to be delayed for access to ClipboardStrip, which is not a child of this view
+    private fun initialize() {
         if (this::clipboardAdapter.isInitialized) return
-        val colors = Settings.getValues().mColors
         clipboardAdapter = ClipboardAdapter(clipboardLayoutParams, this).apply {
             itemBackgroundId = keyBackgroundId
             pinnedIconResId = pinIconId
+            registerAdapterDataObserver(adapterObserver)
         }
         placeholderView = findViewById(R.id.clipboard_empty_view)
         clipboardRecyclerView = findViewById<ClipboardHistoryRecyclerView>(R.id.clipboard_list).apply {
-            val colCount = 1
-            layoutManager = StaggeredGridLayoutManager(colCount, StaggeredGridLayoutManager.VERTICAL)
-            @Suppress("deprecation") // "no cache" should be fine according to warning in https://developer.android.com/reference/android/view/ViewGroup#setPersistentDrawingCache(int)
+            layoutManager = StaggeredGridLayoutManager(1, StaggeredGridLayoutManager.VERTICAL)
+            @Suppress("deprecation")
             persistentDrawingCache = PERSISTENT_NO_CACHE
             clipboardLayoutParams.setListProperties(this)
             placeholderView = this@ClipboardHistoryView.placeholderView
+            addOnChildAttachStateChangeListener(object : RecyclerView.OnChildAttachStateChangeListener {
+                override fun onChildViewAttachedToWindow(view: View) {
+                    attachCompactStyling(view)
+                }
+                override fun onChildViewDetachedFromWindow(view: View) {}
+            })
         }
-        val clipboardStrip = KeyboardSwitcher.getInstance().clipboardStrip!!
-        getEnabledClipboardToolbarKeys(context.prefs()).forEach {
-            val key = createToolbarKey(context, it)
-            clipboardStrip.addView(key)
-            key.setOnClickListener(this@ClipboardHistoryView)
-            key.setOnLongClickListener(this@ClipboardHistoryView)
-            colors.setColor(key, ColorType.TOOL_BAR_KEY)
-            colors.setBackground(key, ColorType.STRIP_BACKGROUND)
-            toolbarKeys.add(key)
+    }
+
+    private fun attachCompactStyling(card: View) {
+        styleClipCard(card)
+        card.post {
+            if (card.isAttachedToWindow) styleClipCard(card)
+        }
+        if (attachedLayoutListeners.put(card, true) == null) {
+            card.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.isAttachedToWindow) styleClipCard(v)
+            }
+        }
+    }
+
+    private fun postRestyleVisibleCards() {
+        if (!this::clipboardRecyclerView.isInitialized) return
+        clipboardRecyclerView.post {
+            for (i in 0 until clipboardRecyclerView.childCount) {
+                styleClipCard(clipboardRecyclerView.getChildAt(i))
+            }
+        }
+    }
+
+    private fun collectViews(root: View, texts: MutableList<TextView>, images: MutableList<ImageView>) {
+        if (root is TextView) texts.add(root)
+        else if (root is ImageView) images.add(root)
+        if (root is ViewGroup) {
+            for (i in 0 until root.childCount) {
+                collectViews(root.getChildAt(i), texts, images)
+            }
+        }
+    }
+
+    private fun isPinOrIcon(iv: ImageView): Boolean {
+        val name = runCatching { resources.getResourceEntryName(iv.id) }.getOrNull().orEmpty()
+        return name.contains("pin", ignoreCase = true) || name.contains("icon", ignoreCase = true)
+    }
+
+    private fun styleClipCard(card: View) {
+        val texts = mutableListOf<TextView>()
+        val images = mutableListOf<ImageView>()
+        collectViews(card, texts, images)
+
+        val contentImage = images.firstOrNull { !isPinOrIcon(it) }
+        val hasImage = contentImage != null &&
+            contentImage.visibility == View.VISIBLE &&
+            contentImage.drawable != null
+
+        val gapV = dp(2)
+        val cardLp = card.layoutParams
+        if (cardLp is ViewGroup.MarginLayoutParams) {
+            var changed = false
+            if (cardLp.width != ViewGroup.LayoutParams.MATCH_PARENT) {
+                cardLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                changed = true
+            }
+            if (cardLp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+                cardLp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                changed = true
+            }
+            if (cardLp.topMargin != gapV || cardLp.bottomMargin != gapV || cardLp.leftMargin != 0 || cardLp.rightMargin != 0) {
+                cardLp.setMargins(0, gapV, 0, gapV)
+                changed = true
+            }
+            if (changed) card.layoutParams = cardLp
+        }
+        if (card.minimumHeight != 0) card.minimumHeight = 0
+
+        if (hasImage && contentImage != null) {
+            val imgHeight = dp(72)
+            if (contentImage.adjustViewBounds) contentImage.adjustViewBounds = false
+            if (contentImage.scaleType != ImageView.ScaleType.CENTER_CROP) {
+                contentImage.scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            if (contentImage.maxHeight != imgHeight) contentImage.maxHeight = imgHeight
+            val imgLp = contentImage.layoutParams
+            if (imgLp != null && (imgLp.width != ViewGroup.LayoutParams.MATCH_PARENT || imgLp.height != imgHeight)) {
+                imgLp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                imgLp.height = imgHeight
+                contentImage.layoutParams = imgLp
+            }
+            // Hide filename/caption on photo & screenshot cards
+            for (tv in texts) {
+                if (tv.visibility != View.GONE) tv.visibility = View.GONE
+            }
+            val padImg = dp(3)
+            if (card !is TextView && (card.paddingTop != padImg || card.paddingBottom != padImg)) {
+                card.setPadding(padImg, padImg, padImg, padImg)
+            }
+        } else {
+            val padH = dp(10)
+            val padV = dp(6)
+            if (card !is TextView && (card.paddingTop != 0 || card.paddingBottom != 0)) {
+                card.setPadding(0, 0, 0, 0)
+            }
+            for (tv in texts) {
+                if (tv.visibility != View.VISIBLE) tv.visibility = View.VISIBLE
+                if (tv.maxLines != 2) tv.maxLines = 2
+                if (tv.ellipsize != TextUtils.TruncateAt.END) tv.ellipsize = TextUtils.TruncateAt.END
+                if (tv.minHeight != 0) tv.minHeight = 0
+                if (tv.paddingLeft != padH || tv.paddingTop != padV || tv.paddingRight != padH || tv.paddingBottom != padV) {
+                    tv.setPadding(padH, padV, padH, padV)
+                }
+                val raw = tv.text?.toString().orEmpty()
+                if (raw.isNotEmpty()) {
+                    val compact = BLANK_LINES_REGEX.replace(raw, "\n").trim()
+                    if (compact != raw) tv.text = compact
+                }
+            }
+        }
+    }
+
+    private fun keepNormalTopBar() {
+        post {
+            val clipboardStrip = KeyboardSwitcher.getInstance().clipboardStrip ?: return@post
+            clipboardStrip.visibility = View.GONE
+            val parent = clipboardStrip.parent as? ViewGroup
+            if (parent is HorizontalScrollView) {
+                parent.visibility = View.GONE
+            }
+            var ancestor: View? = parent
+            repeat(3) {
+                val group = ancestor as? ViewGroup ?: return@repeat
+                for (i in 0 until group.childCount) {
+                    val child = group.getChildAt(i)
+                    if (child === clipboardStrip || child === parent) continue
+                    val name = runCatching { resources.getResourceEntryName(child.id) }.getOrNull().orEmpty()
+                    if (name == "suggestion_strip_view" || name.contains("suggestion_strip", ignoreCase = true)) {
+                        child.visibility = View.VISIBLE
+                        return@post
+                    }
+                }
+                ancestor = group.parent as? View
+            }
         }
     }
 
@@ -119,19 +256,8 @@ class ClipboardHistoryView @JvmOverloads constructor(
         }
     }
 
-    private fun setupToolbarKeys() {
-        // set layout params
-        val toolbarKeyLayoutParams = LayoutParams(resources.getDimensionPixelSize(R.dimen.config_suggestions_strip_edge_key_width), LayoutParams.MATCH_PARENT)
-        toolbarKeys.forEach { it.layoutParams = toolbarKeyLayoutParams }
-    }
-
-    private fun setupBottomRowKeyboard(editorInfo: EditorInfo, listener: KeyboardActionListener) {
-        val keyboardView = findViewById<MainKeyboardView>(R.id.bottom_row_keyboard)
-        keyboardView.setKeyboardActionListener(listener)
-        PointerTracker.switchTo(keyboardView)
-        val kls = KeyboardLayoutSet.Builder.buildEmojiClipBottomRow(context, editorInfo)
-        val keyboard = kls.getKeyboard(KeyboardElement.CLIPBOARD_BOTTOM_ROW)
-        keyboardView.setKeyboard(keyboard)
+    private fun hideBottomRowKeyboard() {
+        findViewById<MainKeyboardView>(R.id.bottom_row_keyboard)?.visibility = View.GONE
     }
 
     fun setHardwareAcceleratedDrawingEnabled(enabled: Boolean) {
@@ -147,7 +273,6 @@ class ClipboardHistoryView @JvmOverloads constructor(
     ) {
         clipboardHistoryManager = historyManager
         initialize()
-        setupToolbarKeys()
         historyManager.prepareClipboardHistory()
         historyManager.setHistoryChangeListener(this)
         clipboardAdapter.clipboardHistoryManager = historyManager
@@ -157,7 +282,7 @@ class ClipboardHistoryView @JvmOverloads constructor(
         val settings = Settings.getInstance()
         KeyboardTypeface.customTypeface()?.let { params.mTypeface = it }
         setupClipKey(params)
-        setupBottomRowKeyboard(editorInfo, keyboardActionListener)
+        hideBottomRowKeyboard()
 
         placeholderView.apply {
             KeyboardTypeface.applyToTextView(this)
@@ -167,29 +292,31 @@ class ClipboardHistoryView @JvmOverloads constructor(
         clipboardRecyclerView.apply {
             adapter = clipboardAdapter
             val keyboardWidth = ResourceUtils.getKeyboardWidth(context, settings.current)
-            layoutParams.width = keyboardWidth
-            // new ClipboardLayoutParams means ClipboardAdapter has wrong gaps, but that's ok (only relevant when resizing floating keyboard)
+            val fullHeight = ResourceUtils.getSecondaryKeyboardHeight(resources, settings.current)
             ClipboardLayoutParams(context).setListProperties(this)
+            layoutParams.width = keyboardWidth
+            layoutParams.height = fullHeight
 
-            // set side padding
             val keyboardAttr = context.obtainStyledAttributes(
                 null, R.styleable.Keyboard, R.attr.keyboardStyle, R.style.Keyboard)
             val leftPadding = (keyboardAttr.getFraction(R.styleable.Keyboard_keyboardLeftPadding,
                 keyboardWidth, keyboardWidth, 0f)
                     * settings.current.mSidePaddingScale).toInt()
-            val rightPadding =  (keyboardAttr.getFraction(R.styleable.Keyboard_keyboardRightPadding,
+            val rightPadding = (keyboardAttr.getFraction(R.styleable.Keyboard_keyboardRightPadding,
                 keyboardWidth, keyboardWidth, 0f)
                     * settings.current.mSidePaddingScale).toInt()
             keyboardAttr.recycle()
-            setPadding(leftPadding, paddingTop, rightPadding, paddingBottom)
+            clipToPadding = false
+            setPadding(leftPadding, dp(3), rightPadding, dp(3))
         }
 
-        // absurd workaround so Android sets the correct color from stateList (depending on "activated")
-        toolbarKeys.forEach { it.isEnabled = false; it.isEnabled = true }
+        keepNormalTopBar()
+        postRestyleVisibleCards()
     }
 
     fun stopClipboardHistory() {
         if (!this::clipboardAdapter.isInitialized) return
+        attachedLayoutListeners.clear()
         clipboardRecyclerView.adapter = null
         clipboardHistoryManager.setHistoryChangeListener(null)
         clipboardAdapter.clipboardHistoryManager = null
@@ -228,7 +355,6 @@ class ClipboardHistoryView @JvmOverloads constructor(
 
     override fun onClipInserted(position: Int) {
         clipboardAdapter.notifyItemInserted(position)
-        clipboardRecyclerView.smoothScrollToPosition(position)
     }
 
     override fun onClipsRemoved(position: Int, count: Int) {
@@ -238,18 +364,21 @@ class ClipboardHistoryView @JvmOverloads constructor(
     override fun onClipMoved(oldPosition: Int, newPosition: Int) {
         clipboardAdapter.notifyItemMoved(oldPosition, newPosition)
         clipboardAdapter.notifyItemChanged(newPosition)
-        if (newPosition < oldPosition) clipboardRecyclerView.smoothScrollToPosition(newPosition)
     }
 
     override fun onSharedPreferenceChanged(prefs: SharedPreferences?, key: String?) {
-        setToolbarButtonsActivatedStateOnPrefChange(KeyboardSwitcher.getInstance().clipboardStrip!!, key)
+        KeyboardSwitcher.getInstance().clipboardStrip?.let {
+            setToolbarButtonsActivatedStateOnPrefChange(it, key)
+        }
 
-        // The setting can only be changed from a settings screen, but adding it to this listener seems necessary: https://github.com/HeliBorg/HeliBoard/pull/1903#issuecomment-3478424606
         if (::clipboardHistoryManager.isInitialized && key == Settings.PREF_CLIPBOARD_HISTORY_PINNED_FIRST) {
-            // Ensure settings are reloaded first
             Settings.getInstance().onSharedPreferenceChanged(prefs, key)
             clipboardHistoryManager.sortHistoryEntries()
             clipboardAdapter.notifyDataSetChanged()
         }
+    }
+
+    companion object {
+        private val BLANK_LINES_REGEX = Regex("[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n)+")
     }
 }
