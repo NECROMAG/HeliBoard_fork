@@ -175,9 +175,12 @@ open class SettingsActivity : ComponentActivity(), SharedPreferences.OnSharedPre
 
         enableEdgeToEdge()
 
-        if (savedInstanceState == null && !spellchecker) {
+        val needsSetup = !UncachedInputMethodManagerUtils.isThisImeCurrent(this, imm)
+                || !UncachedInputMethodManagerUtils.isThisImeEnabled(this, imm)
+        if (savedInstanceState == null && !spellchecker && !needsSetup) {
             requestScreenshotMediaPermissionIfNeeded()
         }
+
     }
 
     private fun requestScreenshotMediaPermissionIfNeeded() {
