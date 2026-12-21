@@ -21,6 +21,7 @@ import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.inputmethod.CorrectionInfo;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -36,6 +37,7 @@ import helium314.keyboard.keyboard.emoji.EmojiSearchActivity;
 import helium314.keyboard.keyboard.emoji.RecentEmojis;
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode;
 import helium314.keyboard.latin.CapsMode;
+import helium314.keyboard.latin.ClipboardHistoryManager;
 import helium314.keyboard.latin.InputStyle;
 import helium314.keyboard.latin.common.CoordinateUtils;
 import helium314.keyboard.latin.dictionary.Dictionary;
@@ -88,6 +90,7 @@ public final class InputLogic {
     private static final String TAG = InputLogic.class.getSimpleName();
     private static final char INLINE_EMOJI_SEARCH_MARKER = ':';
     private static final int[] EMPTY_CODE_POINTS = new int[0];
+    private static final int MAX_SELECTION_FOR_IME_READ = 4096;
 
     // TODO : Remove this member when we can.
     final LatinIME mLatinIME;
@@ -449,6 +452,14 @@ public final class InputLogic {
                     newSelStart, newSelEnd, false /* shouldFinishComposition */);
         }
 
+        // Skip suggestion lookups and recapitalization on huge selections to avoid IPC stalls
+        if (Math.abs(newSelEnd - newSelStart) > MAX_SELECTION_FOR_IME_READ) {
+            mRecapitalizeStatus.disable();
+            mRecapitalizeStatus.stop();
+            mSuggestionStripViewAccessor.setNeutralSuggestionStrip();
+            return true;
+        }
+
         // The cursor has been moved : we now accept to perform recapitalization
         mRecapitalizeStatus.enable();
         // We moved the cursor. If we are touching a word, we need to resume suggestion.
@@ -559,10 +570,13 @@ public final class InputLogic {
                 commitTyped(settingsValues, LastComposedWord.NOT_A_SEPARATOR);
             }
         } else if (mConnection.hasSelection()) {
-            final CharSequence selectedText = mConnection.getSelectedText(0);
-            if (selectedText != null)
-                // set selected text as rejected to avoid glide typing resulting in exactly the selected word again
-                mWordComposer.setRejectedBatchModeSuggestion(selectedText.toString());
+            final int selLen = Math.abs(mConnection.getExpectedSelectionEnd() - mConnection.getExpectedSelectionStart());
+            if (selLen <= 128) {
+                final CharSequence selectedText = mConnection.getSelectedText(0);
+                if (selectedText != null)
+                    // set selected text as rejected to avoid glide typing resulting in exactly the selected word again
+                    mWordComposer.setRejectedBatchModeSuggestion(selectedText.toString());
+            }
         }
         final int codePointBeforeCursor = mConnection.getCodePointBeforeCursor();
         if (Character.isLetterOrDigit(codePointBeforeCursor)
@@ -771,22 +785,32 @@ public final class InputLogic {
                 mWordComposer.applyProcessedEvent(event, true);
                 break;
             case KeyCode.CLIPBOARD_SELECT_ALL:
-                mConnection.selectAll();
+                if (!ClipboardHistoryManager.nativeSelectAll(mLatinIME.getCurrentInputConnection())) {
+                    mConnection.selectAll();
+                }
                 break;
             case KeyCode.CLIPBOARD_SELECT_WORD:
                 mConnection.selectWord(sv.mSpacingAndPunctuations);
                 break;
             case KeyCode.CLIPBOARD_COPY:
-                mConnection.copyText(true);
+                if (!ClipboardHistoryManager.nativeCopy(mLatinIME.getCurrentInputConnection())) {
+                    mConnection.copyText(true);
+                }
                 break;
-            case KeyCode.CLIPBOARD_COPY_ALL:
-                mConnection.copyText(false);
+            case KeyCode.CLIPBOARD_COPY_ALL: {
+                final InputConnection ic = mLatinIME.getCurrentInputConnection();
+                if (!(ClipboardHistoryManager.nativeSelectAll(ic) && ClipboardHistoryManager.nativeCopy(ic))) {
+                    mConnection.copyText(false);
+                }
                 break;
+            }
             case KeyCode.CLIPBOARD_CLEAR_HISTORY:
                 mLatinIME.getClipboardHistoryManager().clearHistory();
                 break;
             case KeyCode.CLIPBOARD_CUT:
-                if (mConnection.hasSelection()) {
+                if (ClipboardHistoryManager.nativeCut(mLatinIME.getCurrentInputConnection())) {
+                    inputTransaction.setDidAffectContents();
+                } else if (mConnection.hasSelection()) {
                     mConnection.copyText(true);
                     // fake delete keypress to remove the text
                     final Event backspaceEvent = Event.createSoftwareKeypressEvent(KeyCode.DELETE, 0,
@@ -952,8 +976,9 @@ public final class InputLogic {
         mSpaceState = SpaceState.NONE;
         final SettingsValues sv = inputTransaction.getSettingsValues();
 
-        // wrap / unwrap selected text in codepoint pairs
-        if (!mWordComposer.isComposingWord() && mConnection.hasSelection()) { // we should never be composing when something is selected
+        // wrap / unwrap selected text in codepoint pairs (skip huge selections to avoid 32KB IPC truncation)
+        final int selectedLen = Math.abs(mConnection.getExpectedSelectionEnd() - mConnection.getExpectedSelectionStart());
+        if (!mWordComposer.isComposingWord() && mConnection.hasSelection() && selectedLen <= MAX_SELECTION_FOR_IME_READ) {
             final int pairedCodepoint = sv.mSpacingAndPunctuations.getSecondInSymbolPair(codePoint);
             if (pairedCodepoint != Constants.NOT_A_CODE) {
                 wrapSelection(codePoint, pairedCodepoint);
@@ -1338,14 +1363,23 @@ public final class InputLogic {
         // We should backspace one char and restart suggestion if at the end of a word.
         if (mConnection.hasSelection()) {
             // If there is a selection, remove it.
-            // We also need to unlearn the selected text.
-            CharSequence selection = mConnection.getSelectedText(0);
-            if (!TextUtils.isEmpty(selection)) {
-                unlearnWord(selection.toString(), sv, DictionaryFacilitator.UnlearnEvent.BACKSPACE);
+            // Only read selected text for short word-sized selections to avoid IPC stalls.
+            final int selStart = mConnection.getExpectedSelectionStart();
+            final int selEnd = mConnection.getExpectedSelectionEnd();
+            final int numCharsDeleted = Math.abs(selEnd - selStart);
+            if (numCharsDeleted > 0 && numCharsDeleted <= 128) {
+                CharSequence selection = mConnection.getSelectedText(0);
+                if (!TextUtils.isEmpty(selection)) {
+                    unlearnWord(selection.toString(), sv, DictionaryFacilitator.UnlearnEvent.BACKSPACE);
+                }
             }
-            int numCharsDeleted = mConnection.getExpectedSelectionEnd() - mConnection.getExpectedSelectionStart();
-            mConnection.setSelection(mConnection.getExpectedSelectionEnd(), mConnection.getExpectedSelectionEnd());
-            mConnection.deleteTextBeforeCursor(numCharsDeleted);
+            if (numCharsDeleted > MAX_SELECTION_FOR_IME_READ) {
+                mConnection.commitText("", 1);
+            } else {
+                final int maxSel = Math.max(selStart, selEnd);
+                mConnection.setSelection(maxSel, maxSel);
+                mConnection.deleteTextBeforeCursor(numCharsDeleted);
+            }
             StatsUtils.onBackspaceSelectedText(numCharsDeleted);
             restartSuggestionsAfterDelete(inputTransaction);
             return;
@@ -2621,15 +2655,19 @@ public final class InputLogic {
     }
 
     private void paste(String packageName) {
-        // some apps ignore KeyEvent.KEYCODE_PASTE, other apps ignore CRTL+V
-        // we try to deal with this by committing the text if the clipboard content is simply text,
-        // and use KeyEvent.KEYCODE_PASTE otherwise except for apps that are known to ignore it
+        // Short single-line text can be committed directly; long/multi-line text and non-text
+        // use native in-process paste to avoid WebView/Obsidian commitText stalls.
         String primaryClip = mLatinIME.getClipboardHistoryManager().getPrimaryClipIfText();
-        if (primaryClip != null) {
+        if (primaryClip != null && primaryClip.length() <= 120
+                && primaryClip.indexOf('\n') < 0 && primaryClip.indexOf('\r') < 0) {
             mConnection.commitText(primaryClip, 1);
             return;
         }
-        Log.d(TAG, "pasting non-text content");
+        final InputConnection ic = mLatinIME.getCurrentInputConnection();
+        if (ic != null && ic.performContextMenuAction(android.R.id.paste)) {
+            return;
+        }
+        Log.d(TAG, "pasting via key event fallback");
         if (AppWorkarounds.INSTANCE.doesntCareAboutKeycodePaste(packageName) || Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
             sendDownUpKeyEventWithMetaState(KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON);
         else sendDownUpKeyEvent(KeyEvent.KEYCODE_PASTE);
