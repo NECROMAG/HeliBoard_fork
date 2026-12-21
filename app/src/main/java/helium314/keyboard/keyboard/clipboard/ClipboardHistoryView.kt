@@ -213,10 +213,19 @@ class ClipboardHistoryView @JvmOverloads constructor(
                 if (tv.paddingLeft != padH || tv.paddingTop != padV || tv.paddingRight != padH || tv.paddingBottom != padV) {
                     tv.setPadding(padH, padV, padH, padV)
                 }
-                val raw = tv.text?.toString().orEmpty()
-                if (raw.isNotEmpty()) {
-                    val compact = BLANK_LINES_REGEX.replace(raw, "\n").trim()
-                    if (compact != raw) tv.text = compact
+                val rawSeq = tv.text
+                if (!rawSeq.isNullOrEmpty()) {
+                    val isLong = rawSeq.length > MAX_PREVIEW_CHARS
+                    val slice = if (isLong) {
+                        rawSeq.subSequence(0, MAX_PREVIEW_CHARS - 1).toString()
+                    } else {
+                        rawSeq.toString()
+                    }
+                    val compact = BLANK_LINES_REGEX.replace(slice, "\n").trim()
+                    val display = if (isLong) "$compact…" else compact
+                    if (isLong || display != slice) {
+                        tv.text = display
+                    }
                 }
             }
         }
@@ -346,8 +355,11 @@ class ClipboardHistoryView @JvmOverloads constructor(
 
     override fun onKeyUp(clipId: Long) {
         val clipContent = clipboardHistoryManager.getHistoryEntryContent(clipId)
-        if (clipContent?.filename != null) keyboardActionListener.onContent(clipContent.getContentInfo(context))
-        else keyboardActionListener.onTextInput(clipContent?.text)
+        if (clipContent?.filename != null) {
+            keyboardActionListener.onContent(clipContent.getContentInfo(context))
+        } else {
+            clipContent?.text?.let { clipboardHistoryManager.pasteTextFast(it) }
+        }
         keyboardActionListener.onReleaseKey(KeyCode.NOT_SPECIFIED, false)
         if (Settings.getValues().mAlphaAfterClipHistoryEntry)
             keyboardActionListener.onCodeInput(KeyCode.ALPHA, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false)
@@ -379,6 +391,7 @@ class ClipboardHistoryView @JvmOverloads constructor(
     }
 
     companion object {
+        private const val MAX_PREVIEW_CHARS = 240
         private val BLANK_LINES_REGEX = Regex("[ \\t]*\\r?\\n(?:[ \\t]*\\r?\\n)+")
     }
 }
