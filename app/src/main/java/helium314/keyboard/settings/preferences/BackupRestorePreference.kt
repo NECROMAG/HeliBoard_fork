@@ -16,15 +16,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.core.content.edit
 import helium314.keyboard.dictionarypack.DictionaryPackConstants
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.keyboard.emoji.SupportedEmojis
 import helium314.keyboard.latin.R
+import helium314.keyboard.latin.checkVersionUpgrade
 import helium314.keyboard.latin.common.FileUtils
 import helium314.keyboard.latin.database.Database
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.transferOldPinnedClips
 import helium314.keyboard.latin.utils.DeviceProtectedUtils
 import helium314.keyboard.latin.utils.ExecutorUtils
+import helium314.keyboard.latin.utils.IntentUtils
 import helium314.keyboard.latin.utils.LayoutUtilsCustom
 import helium314.keyboard.latin.utils.Log
 import helium314.keyboard.latin.utils.SubtypeSettings
@@ -47,10 +51,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
-import androidx.core.content.edit
-import helium314.keyboard.latin.checkVersionUpgrade
-import helium314.keyboard.latin.transferOldPinnedClips
-import helium314.keyboard.latin.utils.IntentUtils
 
 @Composable
 fun BackupRestorePreference(setting: Setting) {
@@ -99,8 +99,6 @@ fun BackupRestorePreference(setting: Setting) {
 private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLauncher<Intent, ActivityResult> {
     val ctx = LocalContext.current
     return filePicker { uri ->
-        // zip all files matching the backup patterns
-        // essentially this is the typed words information, and user-added dictionaries
         val filesDir = ctx.filesDir ?: return@filePicker
         val filesPath = filesDir.path + File.separator
         val files = mutableListOf<File>()
@@ -110,10 +108,9 @@ private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLaun
                 files.add(file)
         }
         val protectedFilesDir = DeviceProtectedUtils.getFilesDir(ctx)
-        val protectedFilesPath = protectedFilesDir.path + File.separator
         val protectedFiles = mutableListOf<File>()
         protectedFilesDir.walk().forEach { file ->
-            val path = file.path.replace(protectedFilesPath, "")
+            val path = file.path.replace(protectedFilesDir.path + File.separator, "")
             if (file.isFile && backupFilePatterns.any { path.matches(it) })
                 protectedFiles.add(file)
         }
@@ -121,7 +118,6 @@ private fun backupLauncher(onError: (String) -> Unit): ManagedActivityResultLaun
         ExecutorUtils.getBackgroundExecutor(ExecutorUtils.KEYBOARD).execute {
             try {
                 ctx.getActivity()?.contentResolver?.openOutputStream(uri)?.use { os ->
-                    // write files to zip
                     val zipStream = ZipOutputStream(os)
                     files.forEach {
                         val fileStream = FileInputStream(it).buffered()
@@ -178,7 +174,7 @@ private fun restoreLauncher(onError: (String) -> Unit): ManagedActivityResultLau
             val filesDir2 = File(filesDir.absolutePath + "2")
             val deviceProtectedFilesDir2 = File(deviceProtectedFilesDir.absolutePath + "2")
             filesDir.renameTo(filesDir2)
-            deviceProtectedFilesDir2.renameTo(deviceProtectedFilesDir2)
+            deviceProtectedFilesDir.renameTo(deviceProtectedFilesDir2)
             try {
                 var anyMatch = false
                 ctx.getActivity()?.contentResolver?.openInputStream(uri)?.use { inputStream ->
@@ -335,7 +331,7 @@ fun restoreDefaultBackupFromAssets(ctx: Context) {
     }
 }
 
-@Suppress("UNCHECKED_CAST") // it is checked... but whatever (except string set, because can't check for that))
+@Suppress("UNCHECKED_CAST")
 private fun settingsToJsonStream(settings: Map<String?, Any?>, out: OutputStream) {
     val booleans = settings.filter { it.key is String && it.value is Boolean } as Map<String, Boolean>
     val ints = settings.filter { it.key is String && it.value is Int } as Map<String, Int>
@@ -343,7 +339,6 @@ private fun settingsToJsonStream(settings: Map<String?, Any?>, out: OutputStream
     val floats = settings.filter { it.key is String && it.value is Float } as Map<String, Float>
     val strings = settings.filter { it.key is String && it.value is String } as Map<String, String>
     val stringSets = settings.filter { it.key is String && it.value is Set<*> } as Map<String, Set<String>>
-    // now write
     out.write("boolean settings\n".toByteArray())
     out.write(Json.encodeToString(booleans).toByteArray())
     out.write("\nint settings\n".toByteArray())
@@ -363,18 +358,40 @@ private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences
     val e = prefs.edit()
     try {
         while (i.hasNext()) {
-            when (i.next()) {
-                "boolean settings" -> Json.decodeFromString>(i.next()).forEach { e.putBoolean(it.key, it.value) }
-                "int settings" -> Json.decodeFromString>(i.next()).forEach { e.putInt(it.key, it.value) }
-                "long settings" -> Json.decodeFromString>(i.next()).forEach { e.putLong(it.key, it.value) }
-                "float settings" -> Json.decodeFromString>(i.next()).forEach { e.putFloat(it.key, it.value) }
-                "string settings" -> Json.decodeFromString>(i.next()).forEach { e.putString(it.key, it.value) }
-                "string set settings" -> Json.decodeFromString>>(i.next()).forEach { e.putStringSet(it.key, it.value) }
+            val section = i.next()
+            if (!i.hasNext()) break
+            val payload = i.next()
+            when (section) {
+                "boolean settings" -> {
+                    val map: Map<String, Boolean> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putBoolean(k, v) }
+                }
+                "int settings" -> {
+                    val map: Map<String, Int> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putInt(k, v) }
+                }
+                "long settings" -> {
+                    val map: Map<String, Long> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putLong(k, v) }
+                }
+                "float settings" -> {
+                    val map: Map<String, Float> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putFloat(k, v) }
+                }
+                "string settings" -> {
+                    val map: Map<String, String> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putString(k, v) }
+                }
+                "string set settings" -> {
+                    val map: Map<String, Set<String>> = Json.decodeFromString(payload)
+                    map.forEach { (k, v) -> e.putStringSet(k, v) }
+                }
             }
         }
         e.apply()
         return true
-    } catch (e: Exception) {
+    } catch (t: Exception) {
+        Log.w("BackupRestore", "Failed to read settings json lines", t)
         return false
     }
 }
@@ -397,7 +414,7 @@ private const val PROTECTED_PREFS_FILE_NAME = "protected_preferences.json"
 
 private val backupFilePatterns by lazy { listOf(
     "blacklists${File.separator}.*\\.txt".toRegex(),
-    "layouts${File.separator}.*${LayoutUtilsCustom.CUSTOM_LAYOUT_PREFIX}+\\..{0,4}".toRegex(), // can't expect a period at the end, as this would break restoring older backups
+    "layouts${File.separator}.*${LayoutUtilsCustom.CUSTOM_LAYOUT_PREFIX}+\\..{0,4}".toRegex(),
     "dicts${File.separator}.*${File.separator}.*user\\.dict".toRegex(),
     "UserHistoryDictionary.*${File.separator}UserHistoryDictionary.*\\.(body|header)".toRegex(),
     "custom_background_image.*".toRegex(),
