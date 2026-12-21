@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 package helium314.keyboard.settings.preferences
 
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.os.Looper
@@ -281,6 +282,59 @@ private fun restoreLauncher(onError: (String) -> Unit): ManagedActivityResultLau
     }
 }
 
+/**
+ * Applies bundled assets/default_backup.zip once on a fresh install.
+ * Skips personal history & clipboard files so the APK is safe to share.
+ */
+fun restoreDefaultBackupFromAssets(ctx: Context) {
+    val prefs = ctx.prefs()
+    if (prefs.getBoolean(PREF_DEFAULT_BACKUP_APPLIED, false)) return
+    try {
+        ctx.assets.open(DEFAULT_BACKUP_ASSET).use { inputStream ->
+            val filesDir = ctx.filesDir
+            val deviceProtectedFilesDir = DeviceProtectedUtils.getFilesDir(ctx)
+            ZipInputStream(inputStream).use { zip ->
+                var entry: ZipEntry? = zip.nextEntry
+                while (entry != null) {
+                    val name = entry.name
+                    val isPersonal = name == Database.NAME ||
+                        name.startsWith("clipboard/") ||
+                        name.contains("UserHistoryDictionary")
+                    if (!isPersonal) {
+                        when {
+                            name.startsWith("unprotected${File.separator}") -> {
+                                val adjustedName = name.substringAfter("unprotected${File.separator}")
+                                if (backupFilePatterns.any { adjustedName.matches(it) }) {
+                                    restoreEntryToDir(zip, deviceProtectedFilesDir, adjustedName)
+                                }
+                            }
+                            backupFilePatterns.any { name.matches(it) } -> {
+                                if (filesDir != null) restoreEntryToDir(zip, filesDir, name)
+                            }
+                            name == PREFS_FILE_NAME -> {
+                                val prefLines = String(zip.readBytes()).split("\n")
+                                readJsonLinesToSettings(prefLines, prefs)
+                            }
+                            name == PROTECTED_PREFS_FILE_NAME -> {
+                                val prefLines = String(zip.readBytes()).split("\n")
+                                readJsonLinesToSettings(prefLines, ctx.protectedPrefs())
+                            }
+                        }
+                    }
+                    zip.closeEntry()
+                    entry = zip.nextEntry
+                }
+            }
+        }
+        prefs.edit(commit = true) { putBoolean(PREF_DEFAULT_BACKUP_APPLIED, true) }
+        Log.i("DefaultBackup", "Applied default_backup.zip from assets")
+    } catch (_: java.io.FileNotFoundException) {
+        // No bundled default_backup.zip in assets — nothing to apply
+    } catch (t: Throwable) {
+        Log.w("DefaultBackup", "Failed to apply default_backup.zip", t)
+    }
+}
+
 @Suppress("UNCHECKED_CAST") // it is checked... but whatever (except string set, because can't check for that))
 private fun settingsToJsonStream(settings: Map<String?, Any?>, out: OutputStream) {
     val booleans = settings.filter { it.key is String && it.value is Boolean } as Map<String, Boolean>
@@ -310,12 +364,12 @@ private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences
     try {
         while (i.hasNext()) {
             when (i.next()) {
-                "boolean settings" -> Json.decodeFromString<Map<String, Boolean>>(i.next()).forEach { e.putBoolean(it.key, it.value) }
-                "int settings" -> Json.decodeFromString<Map<String, Int>>(i.next()).forEach { e.putInt(it.key, it.value) }
-                "long settings" -> Json.decodeFromString<Map<String, Long>>(i.next()).forEach { e.putLong(it.key, it.value) }
-                "float settings" -> Json.decodeFromString<Map<String, Float>>(i.next()).forEach { e.putFloat(it.key, it.value) }
-                "string settings" -> Json.decodeFromString<Map<String, String>>(i.next()).forEach { e.putString(it.key, it.value) }
-                "string set settings" -> Json.decodeFromString<Map<String, Set<String>>>(i.next()).forEach { e.putStringSet(it.key, it.value) }
+                "boolean settings" -> Json.decodeFromString>(i.next()).forEach { e.putBoolean(it.key, it.value) }
+                "int settings" -> Json.decodeFromString>(i.next()).forEach { e.putInt(it.key, it.value) }
+                "long settings" -> Json.decodeFromString>(i.next()).forEach { e.putLong(it.key, it.value) }
+                "float settings" -> Json.decodeFromString>(i.next()).forEach { e.putFloat(it.key, it.value) }
+                "string settings" -> Json.decodeFromString>(i.next()).forEach { e.putString(it.key, it.value) }
+                "string set settings" -> Json.decodeFromString>>(i.next()).forEach { e.putStringSet(it.key, it.value) }
             }
         }
         e.apply()
@@ -336,6 +390,8 @@ private fun restoreEntryToDir(zip: ZipInputStream, baseDir: File, entryName: Str
     return true
 }
 
+private const val DEFAULT_BACKUP_ASSET = "default_backup.zip"
+private const val PREF_DEFAULT_BACKUP_APPLIED = "default_backup_applied"
 private const val PREFS_FILE_NAME = "preferences.json"
 private const val PROTECTED_PREFS_FILE_NAME = "protected_preferences.json"
 
